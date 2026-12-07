@@ -20,7 +20,7 @@ use ratatui_image::picker::Picker;
 
 
 use tui_pdf::{
-    ContentSource, Document, LinkState, PdfViewState, PdfWidget, SearchState, StatusBar,
+    ContentSource, Document, LinkState, PdfViewState, PdfWidget, SearchState, SelectionState, StatusBar,
     TocState, TocWidget, capture_url,
     ZoteroEntry, ZoteroLibrary, latest_pdf, load_config, load_library, save_config,
     send_forward, socket_path, synctex_edit, synctex_view, jump_to_neovim,
@@ -255,14 +255,27 @@ fn metadata_fields(entry: &ZoteroEntry) -> Vec<(String, String)> {
 }
 
 fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    use base64::Engine;
     use std::process::{Command, Stdio};
-    // Try xclip, xsel, wl-copy in order
-    let candidates = [
-        ("xclip", &["-selection", "clipboard"] as &[&str]),
-        ("xsel", &["--clipboard", "--input"]),
-        ("wl-copy", &[]),
-    ];
-    for (cmd, args) in &candidates {
+
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let candidates: &[(&str, &[&str])] = if is_wayland {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+            ("pbcopy", &[]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+            ("wl-copy", &[]),
+            ("pbcopy", &[]),
+        ]
+    };
+
+    for (cmd, args) in candidates {
         if let Ok(mut child) = Command::new(cmd)
             .args(*args)
             .stdin(Stdio::piped())
@@ -271,12 +284,42 @@ fn copy_to_clipboard(text: &str) -> io::Result<()> {
             .spawn()
         {
             if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(text.as_bytes())?;
+                let _ = stdin.write_all(text.as_bytes());
             }
-            child.wait()?;
-            return Ok(());
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
         }
     }
+
+    // Fallback to OSC 52 for modern terminals (Kitty, Ghostty, WezTerm, iTerm2,
+    // Alacritty, foot, tmux) when no external clipboard binary is available
+    // (e.g. over SSH).
+    let supports_osc52 = std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("TMUX").is_some()
+        || std::env::var("TERM")
+            .map(|t| {
+                let t = t.to_ascii_lowercase();
+                t.contains("kitty")
+                    || t.contains("ghostty")
+                    || t.contains("wezterm")
+                    || t.contains("alacritty")
+                    || t.contains("foot")
+                    || t.contains("tmux")
+            })
+            .unwrap_or(false);
+    if supports_osc52 {
+        let encoded = base64::prelude::BASE64_STANDARD.encode(text.as_bytes());
+        let mut out = io::stdout();
+        write!(out, "\x1b]52;c;{}\x07", encoded)?;
+        out.flush()?;
+        return Ok(());
+    }
+
     Err(io::Error::new(io::ErrorKind::NotFound, "no clipboard tool found"))
 }
 
@@ -1292,7 +1335,9 @@ KEYBINDINGS:
     d                           Document picker
     Tab/Shift+Tab               Cycle between open documents
     x                           Close current document
-    q/Esc                       Quit
+    q/Esc                       Quit (Esc clears selection/search)
+    y/c/Ctrl+C                  Copy selected text to clipboard
+    Mouse drag / 2x / 3x click  Select text (char / word / line) and copy
     Mouse wheel                 Scroll
     Ctrl+Click                  SyncTeX reverse search");
 }
@@ -2031,6 +2076,10 @@ fn run_app(
     // Metadata view
     let mut metadata_view: Option<Vec<(String, String)>> = None;
 
+    // Text selection state + multi-click tracker: (time, row, col, click_count)
+    let mut selection_state = SelectionState::new();
+    let mut last_click: Option<(Instant, u16, u16, u8)> = None;
+
     // Kitty image rows leave placeholder characters on screen that ratatui's
     // diff records as blank cells, so when an overlay opens or closes, cells
     // the diff considers unchanged keep stale image fragments. Track the view
@@ -2190,7 +2239,7 @@ fn run_app(
                     TocWidget.render(cols[0], frame.buffer_mut(), toc_state);
 
                     if synctex_probe.is_none() {
-                        if let Err(e) = pdf_state.update_image(Some(link_state), search_opt, cols[1].width) {
+                        if let Err(e) = pdf_state.update_image(Some(link_state), search_opt, Some(&selection_state), cols[1].width) {
                             let msg = ratatui::widgets::Paragraph::new(format!("Render error: {e}"));
                             frame.render_widget(msg, cols[1]);
                         } else {
@@ -2201,7 +2250,7 @@ fn run_app(
                     }
                 } else {
                     if synctex_probe.is_none() {
-                        if let Err(e) = pdf_state.update_image(Some(link_state), search_opt, main_area.width) {
+                        if let Err(e) = pdf_state.update_image(Some(link_state), search_opt, Some(&selection_state), main_area.width) {
                             let msg = ratatui::widgets::Paragraph::new(format!("Render error: {e}"));
                             frame.render_widget(msg, main_area);
                         } else {
@@ -2268,6 +2317,7 @@ fn run_app(
                         state: &*pdf_state,
                         link_state: Some(&*link_state),
                         search_state: Some(&*search_state),
+                        selection_state: Some(&selection_state),
                     },
                     status_area,
                 );
@@ -2337,8 +2387,17 @@ fn run_app(
 
             // Handle mouse events
             if let Event::Mouse(mouse) = ev {
+                let overlay_active = metadata_view.is_some()
+                    || doc_picker.is_some()
+                    || synctex_probe.is_some()
+                    || session_input.is_some()
+                    || search_input.is_some()
+                    || goto_input.is_some();
+
                 match mouse.kind {
-                    MouseEventKind::Down(MouseButton::Left) if mouse.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                    MouseEventKind::Down(MouseButton::Left)
+                        if mouse.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                    {
                         if let Some((page, pdf_x, pdf_y)) =
                             pdf_state.terminal_to_pdf(mouse.row, mouse.column)
                         {
@@ -2376,8 +2435,108 @@ fn run_app(
                             }
                         }
                     }
-                    MouseEventKind::ScrollUp => pdf_state.scroll_up(5),
-                    MouseEventKind::ScrollDown => pdf_state.scroll_down(5),
+                    MouseEventKind::Down(MouseButton::Left) if !overlay_active => {
+                        if let Some((page, pdf_x, pdf_y)) =
+                            pdf_state.terminal_to_pdf(mouse.row, mouse.column)
+                        {
+                            let now = Instant::now();
+                            let click_count = match last_click {
+                                Some((prev_t, prev_r, prev_c, prev_n))
+                                    if now.duration_since(prev_t) <= Duration::from_millis(400)
+                                        && mouse.row.abs_diff(prev_r) <= 1
+                                        && mouse.column.abs_diff(prev_c) <= 1 =>
+                                {
+                                    (prev_n % 3) + 1
+                                }
+                                _ => 1,
+                            };
+                            last_click = Some((now, mouse.row, mouse.column, click_count));
+
+                            match click_count {
+                                1 => {
+                                    selection_state.begin_drag(source, page, pdf_x, pdf_y);
+                                }
+                                2 => {
+                                    if selection_state.select_word(source, page, pdf_x, pdf_y) {
+                                        if copy_to_clipboard(selection_state.text()).is_ok() {
+                                            selection_state.copied = true;
+                                            status_message = Some((
+                                                format!(
+                                                    "Copied {} chars to clipboard",
+                                                    selection_state.char_count()
+                                                ),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if selection_state.select_line(source, page, pdf_x, pdf_y) {
+                                        if copy_to_clipboard(selection_state.text()).is_ok() {
+                                            selection_state.copied = true;
+                                            status_message = Some((
+                                                format!(
+                                                    "Copied {} chars to clipboard",
+                                                    selection_state.char_count()
+                                                ),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left)
+                        if !overlay_active && selection_state.is_dragging() =>
+                    {
+                        if let Some((_, ay, _, ah)) = pdf_state.last_render_area {
+                            if mouse.row < ay {
+                                pdf_state.scroll_up(2);
+                            } else if mouse.row >= ay + ah {
+                                pdf_state.scroll_down(2);
+                            }
+                        }
+                        if let Some((page, pdf_x, pdf_y)) =
+                            pdf_state.terminal_to_pdf_clamped(mouse.row, mouse.column)
+                        {
+                            selection_state.update_drag(source, page, pdf_x, pdf_y);
+                        }
+                    }
+                    MouseEventKind::Up(MouseButton::Left) if selection_state.is_dragging() => {
+                        if selection_state.end_drag() {
+                            if copy_to_clipboard(selection_state.text()).is_ok() {
+                                selection_state.copied = true;
+                                status_message = Some((
+                                    format!(
+                                        "Copied {} chars to clipboard",
+                                        selection_state.char_count()
+                                    ),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        pdf_state.scroll_up(5);
+                        if !overlay_active && selection_state.is_dragging() {
+                            if let Some((page, pdf_x, pdf_y)) =
+                                pdf_state.terminal_to_pdf_clamped(mouse.row, mouse.column)
+                            {
+                                selection_state.update_drag(source, page, pdf_x, pdf_y);
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        pdf_state.scroll_down(5);
+                        if !overlay_active && selection_state.is_dragging() {
+                            if let Some((page, pdf_x, pdf_y)) =
+                                pdf_state.terminal_to_pdf_clamped(mouse.row, mouse.column)
+                            {
+                                selection_state.update_drag(source, page, pdf_x, pdf_y);
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -2606,6 +2765,23 @@ fn run_app(
                         KeyCode::Char('t') => toc_state.toggle(),
                         KeyCode::Char('j') | KeyCode::Down => toc_state.next(),
                         KeyCode::Char('k') | KeyCode::Up => toc_state.prev(),
+                        KeyCode::Char('y') | KeyCode::Char('c') if selection_state.is_active() => {
+                            if copy_to_clipboard(selection_state.text()).is_ok() {
+                                selection_state.copied = true;
+                                status_message = Some((
+                                    format!(
+                                        "Copied {} chars to clipboard",
+                                        selection_state.char_count()
+                                    ),
+                                    Instant::now(),
+                                ));
+                            } else {
+                                status_message = Some((
+                                    "Failed to copy (install xclip, xsel, or wl-copy)".to_string(),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
                         KeyCode::Enter => {
                             if let Some(page) = toc_state.selected_page() {
                                 pdf_state.go_to_page(page);
@@ -2764,8 +2940,30 @@ fn run_app(
                                 }
                             }
                         }
+                        KeyCode::Char('y') | KeyCode::Char('c') => {
+                            if selection_state.is_active() {
+                                if copy_to_clipboard(selection_state.text()).is_ok() {
+                                    selection_state.copied = true;
+                                    status_message = Some((
+                                        format!(
+                                            "Copied {} chars to clipboard",
+                                            selection_state.char_count()
+                                        ),
+                                        Instant::now(),
+                                    ));
+                                } else {
+                                    status_message = Some((
+                                        "Failed to copy (install xclip, xsel, or wl-copy)"
+                                            .to_string(),
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                        }
                         KeyCode::Esc => {
-                            if search_state.active {
+                            if selection_state.is_active() {
+                                selection_state.clear();
+                            } else if search_state.active {
                                 search_state.clear();
                             }
                         }
@@ -2845,6 +3043,7 @@ fn run_app(
                                     let _ = pdf_state.initial_render(source);
                                     pdf_state.global_scroll = saved_scroll;
                                     search_state.clear();
+                                    selection_state.clear_cache();
                                     link_state.deactivate();
                                     link_state.page = usize::MAX;
                                     let outlines = source.outlines();

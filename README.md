@@ -47,6 +47,7 @@ Open any file from disk without leaving the viewer (`e`), or switch between open
 - **Auto-reload** — detects file changes and reloads automatically, preserving scroll position (great for LaTeX workflows)
 - **SyncTeX reverse search** — Ctrl+Click on the PDF or press `s` for a keyboard-driven numbered probe overlay, then type a number to jump to the corresponding source line in neovim (requires `synctex` CLI and `$NVIM` socket)
 - **SyncTeX forward search** — integrates with texlab LSP to scroll the PDF to the source position (`tui-pdf --forward line:col:file doc.pdf`)
+- **Mouse text selection** — click and drag to select text across lines or pages, double-click to select a word, or triple-click to select a line; selected text is highlighted on the page and copied to the clipboard (`y`/`c`/`Ctrl+C` to copy again, `Esc` or click to clear)
 - **Mouse wheel scrolling** — scroll through the document with the mouse wheel
 - **Fit to width** — resize zoom to fit the page width to the terminal (`w`)
 - **File browser** — open any document from the filesystem without leaving the viewer (`e`): a directory browser starting at your home directory (or the last directory you visited this session), listing PDFs, EPUBs, Markdown, and other supported files
@@ -67,7 +68,7 @@ Optional, per feature:
 
 - **synctex** CLI and `$NVIM` socket — SyncTeX reverse search into neovim
 - **Chrome/Chromium** — rendering web pages from a URL
-- **xclip**, **xsel**, or **wl-copy** — copying BibTeX to the clipboard
+- **xclip**, **xsel**, or **wl-copy** — copying selected text and BibTeX to the clipboard (falls back to OSC 52 on supported terminals)
 - **ssh**/**scp** — sending to / syncing with a reMarkable in Developer Mode
 - **[rmapi](https://github.com/ddvk/rmapi)** — sending to the reMarkable cloud (`C`)
 
@@ -216,7 +217,10 @@ tui-pdf --completions zsh
 | `C` | Send PDF to reMarkable cloud (via rmapi) |
 | `S` | Save session (prompts for name, or saves to current session) |
 | `x` | Close current document |
-| `q` / `Esc` | Quit |
+| `y` / `c` / `Ctrl+C` | Copy selected text to clipboard |
+| `q` / `Esc` | Quit (`Esc` clears selection or search first) |
+| Left click & drag | Select text (highlights and copies to clipboard) |
+| Double / triple click | Select word / line |
 | Mouse wheel | Scroll up/down |
 | Ctrl+Click | SyncTeX reverse search (jump to source in neovim) |
 

@@ -178,4 +178,10 @@ impl Document {
         let page = self.page(index)?;
         Ok(page.search(needle, hit_max)?.to_vec())
     }
+
+    /// Extract character and line geometry for text selection on a given page.
+    pub fn extract_page_text(&self, index: usize) -> Result<crate::selection::PageText> {
+        let page = self.page(index)?;
+        crate::selection::PageText::from_mupdf_page(&page)
+    }
 }

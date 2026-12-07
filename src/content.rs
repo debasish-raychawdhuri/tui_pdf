@@ -103,6 +103,13 @@ impl ContentSource {
         }
     }
 
+    pub fn extract_page_text(&self, index: usize) -> crate::selection::PageText {
+        match self {
+            ContentSource::Pdf(doc) => doc.extract_page_text(index).unwrap_or_default(),
+            ContentSource::Web(_) => crate::selection::PageText::default(),
+        }
+    }
+
     pub fn is_pdf(&self) -> bool {
         matches!(self, ContentSource::Pdf(_))
     }

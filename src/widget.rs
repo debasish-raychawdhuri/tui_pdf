@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Rect, Size};
@@ -17,6 +17,7 @@ use crate::renderer::{
     split_into_stripes, HighlightRect, StripeCache,
 };
 use crate::search::SearchState;
+use crate::selection::SelectionState;
 
 /// Number of blank terminal rows inserted between consecutive pages.
 const PAGE_GAP: usize = 1;
@@ -122,9 +123,10 @@ pub struct PdfViewState {
 
     last_key: u32,
     last_link_overlay: Option<(usize, usize)>,
-    last_search_overlay: Option<(String, usize)>,
+    last_search_overlay: Option<(String, usize, usize)>,
+    last_selection_version: u64,
     /// Stripes that currently have highlight overlays: (page, stripe_index)
-    dirty_highlight_stripes: Vec<(usize, usize)>,
+    dirty_highlight_stripes: HashSet<(usize, usize)>,
 
     // Pre-render: next page to render, renders outward from start
     prerender_queue: Vec<usize>,
@@ -166,7 +168,8 @@ impl PdfViewState {
             last_key: 0,
             last_link_overlay: None,
             last_search_overlay: None,
-            dirty_highlight_stripes: Vec::new(),
+            last_selection_version: 0,
+            dirty_highlight_stripes: HashSet::new(),
             prerender_queue: Vec::new(),
             prerender_pos: 0,
             inverted: false,
@@ -282,6 +285,7 @@ impl PdfViewState {
         self.inverted = !self.inverted;
         self.last_link_overlay = None;
         self.last_search_overlay = None;
+        self.last_selection_version = u64::MAX;
         self.rendered_pages.clear();
         self.dirty_highlight_stripes.clear();
         let _ = self.initial_render(source);
@@ -295,6 +299,9 @@ impl PdfViewState {
     /// Install reMarkable pen strokes (page -> strokes) to overlay on the PDF.
     pub fn set_annotations(&mut self, ann: HashMap<usize, Vec<crate::rm_lines::Stroke>>) {
         self.annotations = Some(ann);
+        self.last_link_overlay = None;
+        self.last_search_overlay = None;
+        self.last_selection_version = u64::MAX;
         self.rendered_pages.clear();
         self.dirty_highlight_stripes.clear();
     }
@@ -302,6 +309,9 @@ impl PdfViewState {
     /// Toggle the annotation overlay on/off and re-render.
     pub fn toggle_annotations(&mut self, source: &ContentSource) {
         self.show_annotations = !self.show_annotations;
+        self.last_link_overlay = None;
+        self.last_search_overlay = None;
+        self.last_selection_version = u64::MAX;
         self.rendered_pages.clear();
         self.dirty_highlight_stripes.clear();
         let _ = self.initial_render(source);
@@ -312,6 +322,7 @@ impl PdfViewState {
         self.global_scroll = self.global_scroll.min(self.total_stripes.saturating_sub(1));
         self.last_link_overlay = None;
         self.last_search_overlay = None;
+        self.last_selection_version = u64::MAX;
         self.rendered_pages.clear();
         self.dirty_highlight_stripes.clear();
         // Re-render visible pages immediately at new zoom
@@ -333,6 +344,7 @@ impl PdfViewState {
         self.prerender_pos = 0;
         self.last_link_overlay = None;
         self.last_search_overlay = None;
+        self.last_selection_version = u64::MAX;
         self.global_scroll = self.global_scroll.min(self.total_stripes.saturating_sub(1));
     }
 
@@ -368,6 +380,7 @@ impl PdfViewState {
         self.prerender_pos = 0;
         self.last_link_overlay = None;
         self.last_search_overlay = None;
+        self.last_selection_version = u64::MAX;
 
         if page < self.cumulative_stripes.len() {
             let font_height = self.picker.font_size().height.max(1) as f32;
@@ -397,6 +410,7 @@ impl PdfViewState {
         self.dirty_highlight_stripes.clear();
         self.last_link_overlay = None;
         self.last_search_overlay = None;
+        self.last_selection_version = u64::MAX;
     }
 
     /// Returns (page_0indexed, pdf_y_points) for the current scroll position.
@@ -425,16 +439,41 @@ impl PdfViewState {
     }
 
     /// Convert a terminal (row, col) position to PDF (page, x, y) coordinates.
+    /// Returns `None` if `(term_row, term_col)` lies outside the PDF render area.
     pub fn terminal_to_pdf(&self, term_row: u16, term_col: u16) -> Option<(usize, f32, f32)> {
-        let (ax, ay, aw, _ah) = self.last_render_area?;
-        if term_col < ax || term_row < ay {
+        let (ax, ay, aw, ah) = self.last_render_area?;
+        if term_col < ax || term_col >= ax + aw || term_row < ay || term_row >= ay + ah {
+            return None;
+        }
+        self.terminal_to_pdf_inner(term_row, term_col, ax, ay, aw)
+    }
+
+    /// Convert a terminal (row, col) position to PDF (page, x, y) coordinates,
+    /// clamping coordinates to the PDF render area. Used during mouse drags so
+    /// dragging into the margins or status bar keeps updating the selection smoothly.
+    pub fn terminal_to_pdf_clamped(&self, term_row: u16, term_col: u16) -> Option<(usize, f32, f32)> {
+        let (ax, ay, aw, ah) = self.last_render_area?;
+        if aw == 0 || ah == 0 {
+            return None;
+        }
+        let clamped_row = term_row.clamp(ay, ay + ah - 1);
+        let clamped_col = term_col.clamp(ax, ax + aw - 1);
+        self.terminal_to_pdf_inner(clamped_row, clamped_col, ax, ay, aw)
+    }
+
+    fn terminal_to_pdf_inner(
+        &self,
+        term_row: u16,
+        term_col: u16,
+        ax: u16,
+        ay: u16,
+        aw: u16,
+    ) -> Option<(usize, f32, f32)> {
+        if self.total_stripes == 0 || self.cumulative_stripes.is_empty() {
             return None;
         }
         let screen_row = (term_row - ay) as usize;
-        let g = self.global_scroll + screen_row;
-        if g >= self.total_stripes {
-            return None;
-        }
+        let g = (self.global_scroll + screen_row).min(self.total_stripes.saturating_sub(1));
 
         let page_idx = match self.cumulative_stripes.binary_search(&g) {
             Ok(i) => i,
@@ -449,13 +488,27 @@ impl PdfViewState {
         let font_width = self.picker.font_size().width as f32;
         let scale = (crate::renderer::DEFAULT_DPI / 72.0) * self.zoom;
 
-        let pw = self.page_pixel_widths.get(page_idx).copied().unwrap_or(0) as u16;
-        let img_cols = if font_width > 0.0 { (pw + font_width as u16 - 1) / font_width as u16 } else { aw };
-        let x_offset = if img_cols < aw { (aw - img_cols) / 2 } else { 0 };
+        let pw = self.page_pixel_widths.get(page_idx).copied().unwrap_or(0);
+        let area_pixel_width = aw as u32 * font_width as u32;
+        let rel_col = (term_col - ax) as f32;
 
-        let col_in_page = (term_col - ax).saturating_sub(x_offset);
-        let pdf_x = (col_in_page as f32 * font_width) / scale;
-        let pdf_y = (local_stripe as f32 * font_height) / scale;
+        let pixel_x = if area_pixel_width > 0 && pw > area_pixel_width {
+            // Page is wider than the viewport and horizontally center-cropped in `build_protocol`.
+            let crop_left = (pw - area_pixel_width) / 2;
+            (rel_col + 0.5) * font_width + crop_left as f32
+        } else {
+            let img_cols = if font_width > 0.0 {
+                (pw as f32 / font_width).ceil() as u16
+            } else {
+                aw
+            };
+            let x_offset = if img_cols < aw { (aw - img_cols) / 2 } else { 0 };
+            ((rel_col - x_offset as f32 + 0.5) * font_width).max(0.0)
+        };
+        let pixel_y = (local_stripe as f32 + 0.5) * font_height;
+
+        let pdf_x = pixel_x / scale;
+        let pdf_y = pixel_y / scale;
 
         Some((page_idx, pdf_x, pdf_y))
     }
@@ -711,12 +764,14 @@ impl PdfViewState {
         &mut self,
         link_state: Option<&LinkState>,
         search_state: Option<&SearchState>,
+        selection_state: Option<&SelectionState>,
         area_cols: u16,
     ) -> Result<()> {
         // Invalidate protocols if terminal width changed (affects centering crop)
         if area_cols != self.render_cols {
             self.render_cols = area_cols;
             self.rendered_pages.clear();
+            self.dirty_highlight_stripes.clear();
         }
         let cache_key = self.cache_key();
 
@@ -742,10 +797,10 @@ impl PdfViewState {
             self.last_link_overlay = link_overlay;
         }
 
-        // Determine current search overlay state
+        // Determine current search overlay state (include hit count for incremental search)
         let search_overlay = search_state.and_then(|ss| {
             if ss.active {
-                Some((ss.query.clone(), ss.current))
+                Some((ss.query.clone(), ss.current, ss.hits.len()))
             } else {
                 None
             }
@@ -758,16 +813,21 @@ impl PdfViewState {
                     self.rendered_pages.clear();
                     self.dirty_highlight_stripes.clear();
                 }
-                (Some((old_q, _)), Some((new_q, _))) if old_q != new_q => {
+                (Some((old_q, _, _)), Some((new_q, _, _))) if old_q != new_q => {
                     self.rendered_pages.clear();
                     self.dirty_highlight_stripes.clear();
                 }
                 _ => {
-                    // Same query, just moved current index — handled by per-stripe rebuild below
+                    // Same query, just moved current index or added incremental hits
                 }
             }
             self.last_search_overlay = search_overlay.clone();
         }
+
+        // Determine current text selection overlay state
+        let selection_version = selection_state.map_or(0, |s| s.version());
+        let selection_changed = selection_version != self.last_selection_version;
+        self.last_selection_version = selection_version;
 
         let current = self.current_page();
         let window_start = current.saturating_sub(5);
@@ -782,35 +842,34 @@ impl PdfViewState {
         let evict_start = current.saturating_sub(15);
         let evict_end = (current + 16).min(self.page_count);
         self.rendered_pages.retain(|&page, _| page >= evict_start && page < evict_end);
+        self.dirty_highlight_stripes.retain(|&(page, _)| page >= evict_start && page < evict_end);
 
         // Build protocols for pages in the visible window (from cached PNGs)
+        let mut newly_built_pages: HashSet<usize> = HashSet::new();
         for page_idx in window_start..window_end {
+            let had_page = self.rendered_pages.contains_key(&page_idx);
             self.build_page_protocols(page_idx);
-        }
-
-        // Restore previously highlighted stripes to their base (unhighlighted) versions
-        let font_height = self.picker.font_size().height as u32;
-        let scale = (crate::renderer::DEFAULT_DPI / 72.0) * self.zoom;
-
-        if link_changed || search_changed {
-            let old_dirty = std::mem::take(&mut self.dirty_highlight_stripes);
-            for (page_idx, stripe_idx) in old_dirty {
-                if let Some(stripe_pngs) = self.cache.get(page_idx, cache_key) {
-                    if let Some(png) = stripe_pngs.get(stripe_idx) {
-                        if let Some(proto) = self.build_protocol(decode_png(png)) {
-                            if let Some(page_protos) = self.rendered_pages.get_mut(&page_idx) {
-                                if stripe_idx < page_protos.len() {
-                                    page_protos[stripe_idx] = proto;
-                                }
-                            }
-                        }
-                    }
-                }
+            if !had_page && self.rendered_pages.contains_key(&page_idx) {
+                newly_built_pages.insert(page_idx);
             }
         }
 
+        let font_height = self.picker.font_size().height as u32;
+        let scale = (crate::renderer::DEFAULT_DPI / 72.0) * self.zoom;
+        let overlays_changed = link_changed || search_changed || selection_changed;
+
+        let old_dirty = if overlays_changed {
+            std::mem::take(&mut self.dirty_highlight_stripes)
+        } else {
+            HashSet::new()
+        };
+
         // Build highlight overlays — only rebuild individual stripes that overlap highlights
         for page_idx in window_start..window_end {
+            if !overlays_changed && !newly_built_pages.contains(&page_idx) {
+                continue;
+            }
+
             // Collect highlights for this page
             let mut highlights: Vec<HighlightRect> = Vec::new();
 
@@ -859,6 +918,21 @@ impl PdfViewState {
                 }
             }
 
+            if let Some(sel) = selection_state {
+                if sel.is_active() {
+                    for r in sel.rects_on_page(page_idx) {
+                        highlights.push(HighlightRect {
+                            x0: r.x0,
+                            y0: r.y0,
+                            x1: r.x1,
+                            y1: r.y1,
+                            color: [65, 145, 255],
+                            alpha: 0.38,
+                        });
+                    }
+                }
+            }
+
             if highlights.is_empty() {
                 continue;
             }
@@ -871,7 +945,7 @@ impl PdfViewState {
                 let s1 = (((hl.y1 * scale) as u32 + font_height - 1) / font_height.max(1)) as usize;
                 for s in s0..s1.min(stripe_count) {
                     dirty_stripes[s] = true;
-                    self.dirty_highlight_stripes.push((page_idx, s));
+                    self.dirty_highlight_stripes.insert((page_idx, s));
                 }
             }
 
@@ -922,6 +996,28 @@ impl PdfViewState {
                         if let Some(page_protos) = self.rendered_pages.get_mut(&page_idx) {
                             if s < page_protos.len() {
                                 page_protos[s] = proto;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Restore previously highlighted stripes that are no longer highlighted
+        for (page_idx, stripe_idx) in old_dirty {
+            if self.dirty_highlight_stripes.contains(&(page_idx, stripe_idx)) {
+                continue;
+            }
+            if page_idx < window_start || page_idx >= window_end {
+                self.rendered_pages.remove(&page_idx);
+                continue;
+            }
+            if let Some(stripe_pngs) = self.cache.get(page_idx, cache_key) {
+                if let Some(png) = stripe_pngs.get(stripe_idx) {
+                    if let Some(proto) = self.build_protocol(decode_png(png)) {
+                        if let Some(page_protos) = self.rendered_pages.get_mut(&page_idx) {
+                            if stripe_idx < page_protos.len() {
+                                page_protos[stripe_idx] = proto;
                             }
                         }
                     }
@@ -1117,6 +1213,7 @@ pub struct StatusBar<'a> {
     pub state: &'a PdfViewState,
     pub link_state: Option<&'a LinkState>,
     pub search_state: Option<&'a SearchState>,
+    pub selection_state: Option<&'a SelectionState>,
 }
 
 impl<'a> Widget for StatusBar<'a> {
@@ -1125,6 +1222,9 @@ impl<'a> Widget for StatusBar<'a> {
         let has_back = self
             .link_state
             .map_or(false, |ls| !ls.back_stack.is_empty());
+        let has_selection = self
+            .selection_state
+            .map_or(false, |sel| sel.is_active());
         let has_search = self
             .search_state
             .map_or(false, |ss| ss.active);
@@ -1132,6 +1232,16 @@ impl<'a> Widget for StatusBar<'a> {
         let page_info = if is_link_mode {
             format!(
                 " LINK MODE | Page {}/{} | j/k: select link | Enter: follow | Esc: cancel ",
+                self.state.current_page() + 1,
+                self.state.page_count(),
+            )
+        } else if has_selection {
+            let sel = self.selection_state.unwrap();
+            let copied_tag = if sel.copied { ", copied" } else { "" };
+            format!(
+                " Selection ({} chars{}) | y/c/Ctrl+C: copy | Esc: clear | Page {}/{} ",
+                sel.char_count(),
+                copied_tag,
                 self.state.current_page() + 1,
                 self.state.page_count(),
             )
@@ -1169,6 +1279,8 @@ impl<'a> Widget for StatusBar<'a> {
 
         let style = if is_link_mode {
             Style::default().fg(Color::Black).bg(Color::Yellow)
+        } else if has_selection {
+            Style::default().fg(Color::White).bg(Color::Blue)
         } else if has_search {
             Style::default().fg(Color::Black).bg(Color::Green)
         } else {
@@ -1179,6 +1291,8 @@ impl<'a> Widget for StatusBar<'a> {
 
         let bg = if is_link_mode {
             Style::default().bg(Color::Yellow)
+        } else if has_selection {
+            Style::default().bg(Color::Blue)
         } else if has_search {
             Style::default().bg(Color::Green)
         } else {
