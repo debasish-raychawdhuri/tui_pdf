@@ -48,6 +48,7 @@ Open any file from disk without leaving the viewer (`e`), or switch between open
 - **SyncTeX reverse search** — Ctrl+Click on the PDF or press `s` for a keyboard-driven numbered probe overlay, then type a number to jump to the corresponding source line in neovim (requires `synctex` CLI and `$NVIM` socket)
 - **SyncTeX forward search** — integrates with texlab LSP to scroll the PDF to the source position (`tui-pdf --forward line:col:file doc.pdf`)
 - **Mouse text selection** — click and drag to select text across lines or pages, double-click to select a word, or triple-click to select a line; selected text is highlighted on the page and copied to the clipboard (`y`/`c`/`Ctrl+C` to copy again, `Esc` or click to clear)
+- **Keyboard text selection** — press `v` for a caret you move with the arrow keys (or `hjkl`); hold `Shift` to select, and the selection is copied to the clipboard as you go. `Ctrl+←/→` jumps by word, `Home`/`End` by line
 - **Mouse wheel scrolling** — scroll through the document with the mouse wheel
 - **Fit to width** — resize zoom to fit the page width to the terminal (`w`)
 - **File browser** — open any document from the filesystem without leaving the viewer (`e`): a directory browser starting at your home directory (or the last directory you visited this session), listing PDFs, EPUBs, Markdown, and other supported files
@@ -217,6 +218,8 @@ tui-pdf --completions zsh
 | `C` | Send PDF to reMarkable cloud (via rmapi) |
 | `S` | Save session (prompts for name, or saves to current session) |
 | `x` | Close current document |
+| `v` | Caret mode: keyboard text selection |
+| `Shift`+arrows (in caret mode) | Select text (highlights and copies to clipboard) |
 | `y` / `c` / `Ctrl+C` | Copy selected text to clipboard |
 | `q` / `Esc` | Quit (`Esc` clears selection or search first) |
 | Left click & drag | Select text (highlights and copies to clipboard) |
@@ -236,6 +239,20 @@ Select text with the mouse, like in a graphical PDF viewer:
 - **Double-click** selects a word; **triple-click** selects the whole line.
 - The selection is highlighted in blue on the page and **copied to the clipboard automatically** when you release the button. The status bar shows how many characters were copied.
 - Press `y`, `c` or `Ctrl+C` to copy the current selection again. Press `Esc`, or click without dragging, to clear it.
+
+**Keyboard selection (caret mode).** Press `v` to put a red caret at the first line on screen. The status bar turns red and lists the keys.
+
+| Key | Action |
+|-----|--------|
+| Arrows / `h` `j` `k` `l` | Move the caret |
+| `Shift`+arrows / `H` `J` `K` `L` | Extend the selection and copy it to the clipboard |
+| `Ctrl+Left` / `Ctrl+Right` | Jump by word (add `Shift` to select) |
+| `Home` / `End` | Start / end of the line (add `Shift` to select) |
+| `y` / `c` / `Ctrl+C` | Copy the selection again |
+| `Esc` | Clear the selection; press again to leave caret mode |
+| `v` | Leave caret mode |
+
+The view scrolls to keep the caret visible. Up/Down follow reading order, so on a two-column page moving down from the last line of the left column continues at the top of the right column. Other keys (zoom, search, `n`/`p` for pages) still work in caret mode, and clicking places the caret.
 
 Selection follows the PDF's own text layout. It stays inside the column you are dragging in on two-column papers. Lines are separated by newlines, and paragraphs and page breaks by a blank line in the copied text. A plain click and drag selects text; `Ctrl+Click` is reserved for SyncTeX reverse search. Selection works on PDF and Markdown documents, not on rendered web pages or scanned PDFs without a text layer.
 

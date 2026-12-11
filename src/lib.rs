@@ -23,7 +23,7 @@ pub use links::LinkState;
 pub use renderer::{compute_stripe_count, render_page, render_page_dpi, split_into_stripes, StripeCache};
 pub use rm_lines::{DocAnnotations, RawPageStroke, RawStroke, Stroke};
 pub use search::SearchState;
-pub use selection::{CharPos, PageText, SelectionRect, SelectionState};
+pub use selection::{CaretMove, CharPos, PageText, SelectionRect, SelectionState};
 pub use synctex::{jump_to_neovim, send_forward, socket_path, synctex_edit, synctex_view, synctex_positions, SyncTexResult, SyncTexForward, SyncTexPosition};
 pub use toc::{TocState, TocWidget};
 pub use web::{WebContent, capture_url};

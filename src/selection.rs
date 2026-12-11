@@ -339,6 +339,34 @@ pub struct SelectionState {
     text: String,
     /// Monotonically increasing version bumped whenever visible highlights change.
     version: u64,
+    /// Keyboard caret (caret mode): a position *between* characters, drawn at the
+    /// left edge of `chars[char_idx]`. `char_idx == chars.len()` is only used for
+    /// the end of the last page with text. `None` when caret mode is off.
+    caret: Option<Caret>,
+    /// Boundary where the current keyboard (Shift+motion) selection started.
+    key_anchor: Option<CharPos>,
+    /// Remembered x for Up/Down so vertical moves keep their column.
+    goal_x: Option<f32>,
+}
+
+/// Keyboard caret position (see the caret-mode section of `SelectionState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Caret {
+    pos: CharPos,
+    eol: bool,
+}
+
+/// A keyboard caret motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretMove {
+    Left,
+    Right,
+    Up,
+    Down,
+    WordLeft,
+    WordRight,
+    LineStart,
+    LineEnd,
 }
 
 impl SelectionState {
@@ -355,6 +383,9 @@ impl SelectionState {
             rects_by_page: HashMap::new(),
             text: String::new(),
             version: 0,
+            caret: None,
+            key_anchor: None,
+            goal_x: None,
         }
     }
 
@@ -433,6 +464,14 @@ impl SelectionState {
 
         self.anchor = hit;
         self.focus = hit;
+        if self.caret.is_some() {
+            if let Some(h) = hit {
+                self.caret = Some(Caret { pos: h, eol: false });
+                self.key_anchor = None;
+                self.goal_x = None;
+                self.version += 1;
+            }
+        }
         self.drag_start_point = Some((page, pdf_x, pdf_y));
         self.dragging = true;
         self.moved = false;
@@ -460,6 +499,11 @@ impl SelectionState {
             return;
         };
         let pos = CharPos { page, char_idx };
+        if self.caret.is_some() {
+            self.caret = Some(Caret { pos, eol: false });
+            self.key_anchor = None;
+            self.goal_x = None;
+        }
 
         // If the drag began on a page with no text, anchor at the first text hit.
         if self.anchor.is_none() {
@@ -572,6 +616,336 @@ impl SelectionState {
     pub fn clear_cache(&mut self) {
         self.clear();
         self.page_cache.clear();
+        if self.caret.take().is_some() {
+            self.version += 1;
+        }
+        self.key_anchor = None;
+        self.goal_x = None;
+    }
+
+    // ----- Keyboard caret mode -------------------------------------------------
+    //
+    // The caret is a boundary between characters: `pos` is the character just
+    // after it. `pos.char_idx == len` is the end of a page. `eol` marks the end of
+    // a line (after its last character) as distinct from the start of the next
+    // line, which shares the same `pos`; it only affects where the caret is drawn
+    // and how Left/Right step across line breaks.
+
+    /// Whether keyboard caret mode is on.
+    pub fn caret_mode(&self) -> bool {
+        self.caret.is_some()
+    }
+
+    /// Turn caret mode on, placing the caret at the start of the first line at or
+    /// below `(page, pdf_y)` (the top of the viewport). Returns `false` if there
+    /// is no extractable text near there.
+    pub fn enter_caret_mode(&mut self, source: &ContentSource, page: usize, pdf_y: f32) -> bool {
+        let mut found = None;
+        let last = source.page_count().min(page + 21);
+        for p in page..last {
+            self.ensure_page(source, p);
+            let pt = &self.page_cache[&p];
+            let line = if p == page {
+                pt.lines.iter().find(|l| l.y0 >= pdf_y - 1.0)
+            } else {
+                pt.lines.first()
+            };
+            if let Some(l) = line {
+                found = Some(Caret { pos: CharPos { page: p, char_idx: l.char_start }, eol: false });
+                break;
+            }
+        }
+        if found.is_none() {
+            // No text below the viewport top: use the end of the text before it.
+            found = self
+                .prev_text_page(source, page + 1)
+                .map(|p| Caret { pos: CharPos { page: p, char_idx: self.page_cache[&p].chars.len() }, eol: false });
+        }
+        let Some(c) = found else {
+            return false;
+        };
+        self.caret = Some(c);
+        self.key_anchor = None;
+        self.goal_x = None;
+        self.version += 1;
+        true
+    }
+
+    /// Turn caret mode off (keeps any selection).
+    pub fn exit_caret_mode(&mut self) {
+        if self.caret.take().is_some() {
+            self.version += 1;
+        }
+        self.key_anchor = None;
+        self.goal_x = None;
+    }
+
+    /// The caret bar as `(page, rect)` in PDF points, if caret mode is on.
+    pub fn caret_rect(&self) -> Option<(usize, SelectionRect)> {
+        let c = self.caret?;
+        let pt = self.page_cache.get(&c.pos.page)?;
+        let i = c.pos.char_idx;
+        let (x, y0, y1) = match pt.chars.get(i) {
+            Some(ch) if !c.eol => (ch.x0, ch.y0, ch.y1),
+            _ => {
+                let ch = pt.chars.get(i.checked_sub(1)?)?;
+                (ch.x1, ch.y0, ch.y1)
+            }
+        };
+        // MuPDF boxes can be short; pad so the bar is clearly visible.
+        let pad = ((y1 - y0) * 0.25).max(1.0);
+        Some((
+            c.pos.page,
+            SelectionRect { x0: x - 0.6, y0: y0 - pad, x1: x + 0.6, y1: y1 + pad },
+        ))
+    }
+
+    /// Move the caret. With `extend`, grow/shrink the selection from where the
+    /// Shift+motion started; without it, any selection is cleared.
+    /// Returns `true` if a non-empty selection is active afterwards.
+    pub fn move_caret(&mut self, source: &ContentSource, motion: CaretMove, extend: bool) -> bool {
+        let Some(cur) = self.caret else {
+            return false;
+        };
+        self.ensure_page(source, cur.pos.page);
+
+        if extend {
+            // Continue the current keyboard selection, or start a new one here.
+            let continuing = self.key_anchor.is_some()
+                && (self.is_active() || self.key_anchor == Some(cur.pos));
+            if !continuing {
+                self.key_anchor = Some(cur.pos);
+            }
+        }
+
+        let vertical = matches!(motion, CaretMove::Up | CaretMove::Down);
+        if vertical && self.goal_x.is_none() {
+            self.goal_x = self.caret_rect().map(|(_, r)| (r.x0 + r.x1) * 0.5);
+        }
+        let next = match motion {
+            CaretMove::Left => self.prev_caret(cur, source),
+            CaretMove::Right => self.next_caret(cur, source),
+            CaretMove::Up => self.vertical(cur, source, false),
+            CaretMove::Down => self.vertical(cur, source, true),
+            CaretMove::WordLeft => Some(self.word_left(cur, source)),
+            CaretMove::WordRight => Some(self.word_right(cur, source)),
+            CaretMove::LineStart => self.line_start(cur),
+            CaretMove::LineEnd => self.line_end(cur),
+        };
+        if !vertical {
+            self.goal_x = None;
+        }
+        let new = next.unwrap_or(cur);
+        self.caret = Some(new);
+
+        if extend {
+            let a = self.key_anchor.unwrap_or(cur.pos);
+            let (lo, hi) = if a <= new.pos { (a, new.pos) } else { (new.pos, a) };
+            // Boundaries [lo, hi) -> inclusive characters lo..=prev(hi).
+            match self.char_before_pos(hi, source) {
+                Some(last) if last >= lo => {
+                    self.anchor = Some(lo);
+                    self.focus = Some(last);
+                    self.active = true;
+                    self.moved = true;
+                    self.copied = false;
+                    self.recompute(source);
+                }
+                _ => self.clear_keep_caret(),
+            }
+        } else {
+            self.key_anchor = None;
+            if self.active || !self.rects_by_page.is_empty() {
+                self.clear_keep_caret();
+            }
+        }
+        self.version += 1;
+        self.is_active()
+    }
+
+    fn clear_keep_caret(&mut self) {
+        let (caret, key_anchor, goal_x) = (self.caret, self.key_anchor, self.goal_x);
+        self.clear();
+        self.caret = caret;
+        self.key_anchor = key_anchor;
+        self.goal_x = goal_x;
+    }
+
+    fn page_len(&mut self, source: &ContentSource, page: usize) -> usize {
+        self.ensure_page(source, page);
+        self.page_cache[&page].chars.len()
+    }
+
+    /// Next page after `page` that has text (scans at most 20 pages).
+    fn next_text_page(&mut self, source: &ContentSource, page: usize) -> Option<usize> {
+        let n = source.page_count();
+        (page + 1..n.min(page + 21)).find(|&p| self.page_len(source, p) > 0)
+    }
+
+    /// Previous page before `page` that has text (scans at most 20 pages).
+    fn prev_text_page(&mut self, source: &ContentSource, page: usize) -> Option<usize> {
+        (page.saturating_sub(20)..page).rev().find(|&p| self.page_len(source, p) > 0)
+    }
+
+    /// The character just before boundary `pos`, across pages.
+    fn char_before_pos(&mut self, pos: CharPos, source: &ContentSource) -> Option<CharPos> {
+        if pos.char_idx > 0 {
+            return Some(CharPos { page: pos.page, char_idx: pos.char_idx - 1 });
+        }
+        let p = self.prev_text_page(source, pos.page)?;
+        let len = self.page_len(source, p);
+        Some(CharPos { page: p, char_idx: len - 1 })
+    }
+
+    /// Whether `chars[i]` starts a line (and isn't the first char of the page).
+    fn starts_line(&self, page: usize, i: usize) -> bool {
+        let Some(pt) = self.page_cache.get(&page) else { return false };
+        i > 0 && i < pt.chars.len() && pt.chars[i].line_idx != pt.chars[i - 1].line_idx
+    }
+
+    fn next_caret(&mut self, c: Caret, source: &ContentSource) -> Option<Caret> {
+        let CharPos { page, char_idx: i } = c.pos;
+        if c.eol {
+            return Some(Caret { pos: c.pos, eol: false });
+        }
+        let len = self.page_len(source, page);
+        if i >= len {
+            let p = self.next_text_page(source, page)?;
+            return Some(Caret { pos: CharPos { page: p, char_idx: 0 }, eol: false });
+        }
+        let eol = self.starts_line(page, i + 1);
+        Some(Caret { pos: CharPos { page, char_idx: i + 1 }, eol })
+    }
+
+    fn prev_caret(&mut self, c: Caret, source: &ContentSource) -> Option<Caret> {
+        let CharPos { page, char_idx: i } = c.pos;
+        if c.eol {
+            return Some(Caret { pos: CharPos { page, char_idx: i - 1 }, eol: false });
+        }
+        if i == 0 {
+            let p = self.prev_text_page(source, page)?;
+            let len = self.page_len(source, p);
+            return Some(Caret { pos: CharPos { page: p, char_idx: len }, eol: false });
+        }
+        if self.starts_line(page, i) {
+            return Some(Caret { pos: c.pos, eol: true });
+        }
+        Some(Caret { pos: CharPos { page, char_idx: i - 1 }, eol: false })
+    }
+
+    /// Index of the line the caret is on.
+    fn caret_line(&self, c: Caret) -> Option<usize> {
+        let pt = self.page_cache.get(&c.pos.page)?;
+        let i = c.pos.char_idx;
+        let i = if c.eol || i >= pt.chars.len() { i.checked_sub(1)? } else { i };
+        pt.chars.get(i).map(|ch| ch.line_idx)
+    }
+
+    fn line_start(&self, c: Caret) -> Option<Caret> {
+        let l = &self.page_cache.get(&c.pos.page)?.lines[self.caret_line(c)?];
+        Some(Caret { pos: CharPos { page: c.pos.page, char_idx: l.char_start }, eol: false })
+    }
+
+    /// Caret just after the last character of line `line_idx` on `page`.
+    fn end_of_line(&self, page: usize, line_idx: usize) -> Option<Caret> {
+        let pt = self.page_cache.get(&page)?;
+        let l = pt.lines.get(line_idx)?;
+        let eol = l.char_end < pt.chars.len();
+        Some(Caret { pos: CharPos { page, char_idx: l.char_end }, eol })
+    }
+
+    fn line_end(&self, c: Caret) -> Option<Caret> {
+        self.end_of_line(c.pos.page, self.caret_line(c)?)
+    }
+
+    fn vertical(&mut self, c: Caret, source: &ContentSource, down: bool) -> Option<Caret> {
+        let goal = self.goal_x?;
+        let cur_line = self.caret_line(c)?;
+        let page = c.pos.page;
+        let n_lines = self.page_cache[&page].lines.len();
+        let (page, line_idx) = if down {
+            if cur_line + 1 < n_lines {
+                (page, cur_line + 1)
+            } else {
+                (self.next_text_page(source, page)?, 0)
+            }
+        } else if cur_line > 0 {
+            (page, cur_line - 1)
+        } else {
+            let p = self.prev_text_page(source, page)?;
+            (p, self.page_cache[&p].lines.len() - 1)
+        };
+        let pt = &self.page_cache[&page];
+        let l = &pt.lines[line_idx];
+        // Closest boundary to `goal`: each char's left edge, plus the line end.
+        let mut best = l.char_start;
+        let mut best_d = f32::INFINITY;
+        for i in l.char_start..l.char_end {
+            let d = (pt.chars[i].x0 - goal).abs();
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        let end_d = (pt.chars[l.char_end - 1].x1 - goal).abs();
+        if end_d < best_d {
+            return self.end_of_line(page, line_idx);
+        }
+        Some(Caret { pos: CharPos { page, char_idx: best }, eol: false })
+    }
+
+    /// Character just after the caret (`'\n'` at a line end, `None` at a page end).
+    fn char_after(&self, c: Caret) -> Option<char> {
+        if c.eol {
+            return Some('\n');
+        }
+        self.page_cache.get(&c.pos.page)?.chars.get(c.pos.char_idx).map(|ch| ch.ch)
+    }
+
+    /// Character just before the caret (`'\n'` at a line start, `None` at a page start).
+    fn char_before(&self, c: Caret) -> Option<char> {
+        let i = c.pos.char_idx;
+        if !c.eol && self.starts_line(c.pos.page, i) {
+            return Some('\n');
+        }
+        let pt = self.page_cache.get(&c.pos.page)?;
+        pt.chars.get(i.checked_sub(1)?).map(|ch| ch.ch)
+    }
+
+    /// Start of the previous word (Ctrl+Left).
+    fn word_left(&mut self, mut c: Caret, source: &ContentSource) -> Caret {
+        let is_word = |ch: Option<char>| ch.map_or(false, |ch| word_class(ch) == WordClass::Word);
+        while !is_word(self.char_before(c)) {
+            match self.prev_caret(c, source) {
+                Some(p) => c = p,
+                None => return c,
+            }
+        }
+        while is_word(self.char_before(c)) {
+            match self.prev_caret(c, source) {
+                Some(p) => c = p,
+                None => return c,
+            }
+        }
+        c
+    }
+
+    /// Start of the next word (Ctrl+Right).
+    fn word_right(&mut self, mut c: Caret, source: &ContentSource) -> Caret {
+        let is_word = |ch: Option<char>| ch.map_or(false, |ch| word_class(ch) == WordClass::Word);
+        while is_word(self.char_after(c)) {
+            match self.next_caret(c, source) {
+                Some(n) => c = n,
+                None => return c,
+            }
+        }
+        while !is_word(self.char_after(c)) {
+            match self.next_caret(c, source) {
+                Some(n) => c = n,
+                None => return c,
+            }
+        }
+        c
     }
 
     /// Recompute `rects_by_page` and `text` from `(anchor, focus)`.
@@ -817,6 +1191,95 @@ mod tests {
             }
             y += 1.0;
         }
+    }
+
+    fn line_text(pt: &PageText, line: usize) -> String {
+        let l = &pt.lines[line];
+        pt.chars[l.char_start..l.char_end].iter().map(|c| c.ch).collect()
+    }
+
+    #[test]
+    fn caret_mode_shift_motions_select_text() {
+        let source = text_pdf_source("caret");
+        let pt = source.extract_page_text(0);
+        let line0 = line_text(&pt, 0);
+        let line1 = line_text(&pt, 1);
+
+        let mut sel = SelectionState::new();
+        assert!(sel.enter_caret_mode(&source, 0, 0.0));
+        assert!(sel.caret_mode());
+        assert!(sel.caret_rect().is_some());
+
+        // Shift+Right x4 selects the first 4 characters.
+        for _ in 0..4 {
+            sel.move_caret(&source, CaretMove::Right, true);
+        }
+        assert_eq!(sel.text(), line0.chars().take(4).collect::<String>());
+        // Shift+Left x4 shrinks back to nothing.
+        for _ in 0..4 {
+            sel.move_caret(&source, CaretMove::Left, true);
+        }
+        assert!(!sel.is_active());
+
+        // Shift+End selects the whole first line, including its last character.
+        assert!(sel.move_caret(&source, CaretMove::LineEnd, true));
+        assert_eq!(sel.text(), line0);
+
+        // Right past the line end, then Shift+End: exactly the second line.
+        sel.move_caret(&source, CaretMove::Right, false);
+        assert!(!sel.is_active(), "plain motion clears the selection");
+        sel.move_caret(&source, CaretMove::LineEnd, true);
+        assert_eq!(sel.text(), line1);
+
+        // Shift+Home back to the line start empties the selection again.
+        sel.move_caret(&source, CaretMove::LineStart, true);
+        assert!(!sel.is_active());
+
+        // Shift+Up from the start of line 1 selects line 0 plus the line break.
+        sel.move_caret(&source, CaretMove::Up, true);
+        assert_eq!(sel.text(), line0);
+
+        sel.exit_caret_mode();
+        assert!(!sel.caret_mode());
+        assert!(sel.caret_rect().is_none());
+    }
+
+    #[test]
+    fn caret_word_and_line_motions() {
+        let source = text_pdf_source("caret_word");
+        let pt = source.extract_page_text(0);
+        let mut sel = SelectionState::new();
+        assert!(sel.enter_caret_mode(&source, 0, 0.0));
+
+        // Find the line "First paragraph with several words here." and go there.
+        let target = (0..pt.lines.len())
+            .find(|&i| line_text(&pt, i).starts_with("First"))
+            .expect("paragraph line");
+        for _ in 0..target {
+            sel.move_caret(&source, CaretMove::Down, false);
+        }
+        sel.move_caret(&source, CaretMove::LineStart, false);
+        sel.move_caret(&source, CaretMove::WordRight, true);
+        assert_eq!(sel.text().trim_end(), "First");
+        sel.move_caret(&source, CaretMove::WordRight, true);
+        assert_eq!(sel.text().trim_end(), "First paragraph");
+        sel.move_caret(&source, CaretMove::WordLeft, true);
+        assert_eq!(sel.text().trim_end(), "First");
+
+        // Left/Right round-trip leaves the caret where it was.
+        let before = sel.caret_rect().unwrap().1;
+        sel.move_caret(&source, CaretMove::Right, false);
+        sel.move_caret(&source, CaretMove::Left, false);
+        let after = sel.caret_rect().unwrap().1;
+        assert!((before.x0 - after.x0).abs() < 0.01 && (before.y0 - after.y0).abs() < 0.01);
+    }
+
+    #[test]
+    fn caret_mode_on_blank_pdf_is_refused() {
+        let source = sample_source();
+        let mut sel = SelectionState::new();
+        assert!(!sel.enter_caret_mode(&source, 0, 0.0));
+        assert!(!sel.caret_mode());
     }
 
     #[test]

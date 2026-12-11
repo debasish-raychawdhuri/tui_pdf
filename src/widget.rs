@@ -227,6 +227,32 @@ impl PdfViewState {
         self.global_scroll = target.saturating_sub(3).min(self.total_stripes.saturating_sub(1));
     }
 
+    /// Scroll the minimum amount needed so that PDF y-range `y0..y1` on `page`
+    /// is inside the viewport (used to follow the keyboard caret).
+    pub fn ensure_visible(&mut self, page: usize, y0: f32, y1: f32) {
+        if page >= self.page_count || page >= self.cumulative_stripes.len() {
+            return;
+        }
+        let Some((_, _, _, ah)) = self.last_render_area else {
+            self.scroll_to_point(page, y0);
+            return;
+        };
+        let rows = (ah as usize).max(1);
+        let font_height = self.picker.font_size().height.max(1) as f32;
+        let scale = (crate::renderer::DEFAULT_DPI / 72.0) * self.zoom;
+        let base = self.cumulative_stripes[page];
+        let top = base + (y0.max(0.0) * scale / font_height) as usize;
+        let bottom = base + (y1.max(0.0) * scale / font_height) as usize;
+        // Keep a row of context above/below when possible.
+        let margin = if rows > 4 { 1 } else { 0 };
+        if top < self.global_scroll + margin {
+            self.global_scroll = top.saturating_sub(margin);
+        } else if bottom + margin >= self.global_scroll + rows {
+            self.global_scroll = (bottom + margin + 1).saturating_sub(rows);
+        }
+        self.global_scroll = self.global_scroll.min(self.total_stripes.saturating_sub(1));
+    }
+
     pub fn first_page(&mut self) {
         self.go_to_page(0);
     }
@@ -934,6 +960,18 @@ impl PdfViewState {
                         });
                     }
                 }
+                if let Some((cp, r)) = sel.caret_rect() {
+                    if cp == page_idx {
+                        highlights.push(HighlightRect {
+                            x0: r.x0,
+                            y0: r.y0,
+                            x1: r.x1,
+                            y1: r.y1,
+                            color: [230, 30, 30],
+                            alpha: 0.95,
+                        });
+                    }
+                }
             }
 
             if highlights.is_empty() {
@@ -1258,8 +1296,25 @@ impl<'a> Widget for StatusBar<'a> {
         let has_search = self
             .search_state
             .map_or(false, |ss| ss.active);
+        let is_caret_mode = self
+            .selection_state
+            .map_or(false, |sel| sel.caret_mode());
 
-        let page_info = if is_link_mode {
+        let page_info = if is_caret_mode {
+            let sel = self.selection_state.unwrap();
+            let sel_info = if has_selection {
+                let copied_tag = if sel.copied { ", copied" } else { "" };
+                format!(" | {} chars selected{}", sel.char_count(), copied_tag)
+            } else {
+                String::new()
+            };
+            format!(
+                " CARET{} | arrows/hjkl: move | Shift: select | Ctrl+←/→: word | Home/End: line | y: copy | v/Esc: exit | Page {}/{} ",
+                sel_info,
+                self.state.current_page() + 1,
+                self.state.page_count(),
+            )
+        } else if is_link_mode {
             format!(
                 " LINK MODE | Page {}/{} | j/k: select link | Enter: follow | Esc: cancel ",
                 self.state.current_page() + 1,
@@ -1307,7 +1362,9 @@ impl<'a> Widget for StatusBar<'a> {
             )
         };
 
-        let style = if is_link_mode {
+        let style = if is_caret_mode {
+            Style::default().fg(Color::White).bg(Color::Red)
+        } else if is_link_mode {
             Style::default().fg(Color::Black).bg(Color::Yellow)
         } else if has_selection {
             Style::default().fg(Color::White).bg(Color::Blue)
@@ -1319,7 +1376,9 @@ impl<'a> Widget for StatusBar<'a> {
 
         let line = Line::from(vec![Span::styled(page_info, style)]);
 
-        let bg = if is_link_mode {
+        let bg = if is_caret_mode {
+            Style::default().bg(Color::Red)
+        } else if is_link_mode {
             Style::default().bg(Color::Yellow)
         } else if has_selection {
             Style::default().bg(Color::Blue)

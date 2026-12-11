@@ -20,7 +20,7 @@ use ratatui_image::picker::Picker;
 
 
 use tui_pdf::{
-    ContentSource, Document, LinkState, PdfViewState, PdfWidget, SearchState, SelectionState, StatusBar,
+    CaretMove, ContentSource, Document, LinkState, PdfViewState, PdfWidget, SearchState, SelectionState, StatusBar,
     TocState, TocWidget, capture_url,
     ZoteroEntry, ZoteroLibrary, latest_pdf, load_config, load_library, save_config,
     send_forward, socket_path, synctex_edit, synctex_view, jump_to_neovim,
@@ -1322,6 +1322,9 @@ KEYBINDINGS:
     l                           Enter link mode (j/k: select, Enter: follow)
     b                           Go back after following a link
     i                           Toggle color inversion
+    v                           Caret mode: arrows/hjkl move, Shift+arrows/HJKL
+                                select and copy, Ctrl+Left/Right: word,
+                                Home/End: line start/end, v/Esc: exit
     a                           Toggle reMarkable annotation overlay (if any)
     m                           Show Zotero metadata for current PDF
     s                           SyncTeX probe (keyboard reverse search)
@@ -2757,6 +2760,66 @@ fn run_app(
                     continue;
                 }
 
+                // Keyboard caret (selection) mode: arrows move the caret,
+                // Shift+arrows select and auto-copy. Keys not handled here fall
+                // through to the normal bindings (zoom, search, paging, ...).
+                if selection_state.caret_mode() && !toc_state.visible && !link_state.active {
+                    use crossterm::event::KeyModifiers;
+                    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    let motion = match key.code {
+                        KeyCode::Left if ctrl => Some((CaretMove::WordLeft, shift)),
+                        KeyCode::Right if ctrl => Some((CaretMove::WordRight, shift)),
+                        KeyCode::Left => Some((CaretMove::Left, shift)),
+                        KeyCode::Right => Some((CaretMove::Right, shift)),
+                        KeyCode::Up => Some((CaretMove::Up, shift)),
+                        KeyCode::Down => Some((CaretMove::Down, shift)),
+                        KeyCode::Home => Some((CaretMove::LineStart, shift)),
+                        KeyCode::End => Some((CaretMove::LineEnd, shift)),
+                        KeyCode::Char(c) if !ctrl => match c.to_ascii_lowercase() {
+                            'h' => Some((CaretMove::Left, c.is_ascii_uppercase())),
+                            'j' => Some((CaretMove::Down, c.is_ascii_uppercase())),
+                            'k' => Some((CaretMove::Up, c.is_ascii_uppercase())),
+                            'l' => Some((CaretMove::Right, c.is_ascii_uppercase())),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((motion, extend)) = motion {
+                        let selected = selection_state.move_caret(source, motion, extend);
+                        if let Some((page, r)) = selection_state.caret_rect() {
+                            pdf_state.ensure_visible(page, r.y0, r.y1);
+                        }
+                        if extend && selected {
+                            if copy_to_clipboard(selection_state.text()).is_ok() {
+                                selection_state.copied = true;
+                            } else {
+                                status_message = Some((
+                                    "Failed to copy (install xclip, xsel, or wl-copy)".to_string(),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Esc => {
+                            // First Esc clears the selection, second leaves caret mode.
+                            if selection_state.is_active() {
+                                selection_state.clear();
+                            } else {
+                                selection_state.exit_caret_mode();
+                            }
+                            continue;
+                        }
+                        KeyCode::Char('v') if !ctrl => {
+                            selection_state.exit_caret_mode();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
                 if toc_state.visible {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => {
@@ -3014,6 +3077,19 @@ fn run_app(
                         KeyCode::Char('j') | KeyCode::Down => pdf_state.scroll_down(3),
                         KeyCode::Char('k') | KeyCode::Up => pdf_state.scroll_up(3),
                         KeyCode::Char('i') => pdf_state.toggle_invert(source),
+                        KeyCode::Char('v') => {
+                            let (page, pdf_y) = pdf_state.current_pdf_position();
+                            if selection_state.enter_caret_mode(source, page, pdf_y) {
+                                if let Some((page, r)) = selection_state.caret_rect() {
+                                    pdf_state.ensure_visible(page, r.y0, r.y1);
+                                }
+                            } else {
+                                status_message = Some((
+                                    "No selectable text on this page".to_string(),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
                         KeyCode::Char('a') => {
                             if pdf_state.has_annotations() {
                                 pdf_state.toggle_annotations(source);
