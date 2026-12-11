@@ -49,6 +49,7 @@ Open any file from disk without leaving the viewer (`e`), or switch between open
 - **SyncTeX forward search** — integrates with texlab LSP to scroll the PDF to the source position (`tui-pdf --forward line:col:file doc.pdf`)
 - **Mouse text selection** — click and drag to select text across lines or pages, double-click to select a word, or triple-click to select a line; selected text is highlighted on the page and copied to the clipboard (`y`/`c`/`Ctrl+C` to copy again, `Esc` or click to clear)
 - **Keyboard text selection** — press `v` for a caret you move with the arrow keys (or `hjkl`); hold `Shift` to select, and the selection is copied to the clipboard as you go. `Ctrl+←/→` jumps by word, `Home`/`End` by line
+- **Built-in shortcut help** — press `?` to see every keyboard shortcut grouped by mode, and `/` to search them
 - **Mouse wheel scrolling** — scroll through the document with the mouse wheel
 - **Fit to width** — resize zoom to fit the page width to the terminal (`w`)
 - **File browser** — open any document from the filesystem without leaving the viewer (`e`): a directory browser starting at your home directory (or the last directory you visited this session), listing PDFs, EPUBs, Markdown, and other supported files
@@ -183,6 +184,8 @@ tui-pdf --completions zsh
 
 ### Keybindings
 
+Press `?` in the viewer for a full list of shortcuts, grouped by mode. Press `/` in that list to search it: matches are filtered as you type and highlighted. `Enter` keeps the search, `Esc` clears it and a second `Esc` (or `?`/`q`) closes the help. `j`/`k`, `PgDn`/`PgUp` and `g`/`G` scroll. `tui-pdf --help` prints the same list.
+
 | Key | Action |
 |-----|--------|
 | `j` / `Down` | Scroll down |
@@ -218,6 +221,7 @@ tui-pdf --completions zsh
 | `C` | Send PDF to reMarkable cloud (via rmapi) |
 | `S` | Save session (prompts for name, or saves to current session) |
 | `x` | Close current document |
+| `?` | Show all keyboard shortcuts (`/` to search them) |
 | `v` | Caret mode: keyboard text selection |
 | `Shift`+arrows (in caret mode) | Select text (highlights and copies to clipboard) |
 | `y` / `c` / `Ctrl+C` | Copy selected text to clipboard |

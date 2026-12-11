@@ -2,6 +2,7 @@ pub mod config;
 pub mod content;
 pub mod document;
 pub mod error;
+pub mod help;
 pub mod links;
 pub mod markdown;
 pub mod remarkable;
@@ -19,6 +20,7 @@ pub use config::{load_config, save_config, load_session, save_session, list_sess
 pub use content::ContentSource;
 pub use document::Document;
 pub use error::{Result, TuiPdfError};
+pub use help::{HelpOverlay, HelpState};
 pub use links::LinkState;
 pub use renderer::{compute_stripe_count, render_page, render_page_dpi, split_into_stripes, StripeCache};
 pub use rm_lines::{DocAnnotations, RawPageStroke, RawStroke, Stroke};

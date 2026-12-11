@@ -20,7 +20,7 @@ use ratatui_image::picker::Picker;
 
 
 use tui_pdf::{
-    CaretMove, ContentSource, Document, LinkState, PdfViewState, PdfWidget, SearchState, SelectionState, StatusBar,
+    CaretMove, ContentSource, Document, HelpOverlay, HelpState, LinkState, PdfViewState, PdfWidget, SearchState, SelectionState, StatusBar,
     TocState, TocWidget, capture_url,
     ZoteroEntry, ZoteroLibrary, latest_pdf, load_config, load_library, save_config,
     send_forward, socket_path, synctex_edit, synctex_view, jump_to_neovim,
@@ -1310,39 +1310,8 @@ OPTIONS:
     --forward <line:col:file> <pdf>
                                 Send forward search to a running instance
 
-KEYBINDINGS:
-    j/k, Up/Down                Scroll up/down
-    n/p, Right/Left, PgDn/PgUp  Next/previous page
-    Home/End                    First/last page
-    g                           Go to page number
-    +/- or =/−                  Zoom in/out
-    w                           Fit to width
-    /                           Search text (n/p: next/prev match)
-    t                           Toggle table of contents
-    l                           Enter link mode (j/k: select, Enter: follow)
-    b                           Go back after following a link
-    i                           Toggle color inversion
-    v                           Caret mode: arrows/hjkl move, Shift+arrows/HJKL
-                                select and copy, Ctrl+Left/Right: word,
-                                Home/End: line start/end, v/Esc: exit
-    a                           Toggle reMarkable annotation overlay (if any)
-    m                           Show Zotero metadata for current PDF
-    s                           SyncTeX probe (keyboard reverse search)
-    o                           Open Zotero browser
-    O                           Open latest Zotero PDF
-    e                           Open a file from the filesystem (file browser)
-    R                           Send PDF to reMarkable over USB (SSH in Developer
-                                Mode, else the USB web interface)
-    C                           Send PDF to reMarkable cloud (rmapi)
-    S                           Save session (prompts for name first time)
-    d                           Document picker
-    Tab/Shift+Tab               Cycle between open documents
-    x                           Close current document
-    q/Esc                       Quit (Esc clears selection/search)
-    y/c/Ctrl+C                  Copy selected text to clipboard
-    Mouse drag / 2x / 3x click  Select text (char / word / line) and copy
-    Mouse wheel                 Scroll
-    Ctrl+Click                  SyncTeX reverse search");
+KEYBINDINGS (press ? in the viewer to see and search these):");
+    print!("{}", tui_pdf::help::keybindings_text());
 }
 
 fn print_completions_bash() {
@@ -2077,6 +2046,7 @@ fn run_app(
     let mut session_input: Option<String> = None;
 
     // Metadata view
+    let mut help_view: Option<HelpState> = None;
     let mut metadata_view: Option<Vec<(String, String)>> = None;
 
     // Text selection state + multi-click tracker: (time, row, col, click_count)
@@ -2087,10 +2057,15 @@ fn run_app(
     // diff records as blank cells, so when an overlay opens or closes, cells
     // the diff considers unchanged keep stale image fragments. Track the view
     // layout and force a full repaint whenever it changes.
-    let mut prev_view_mode = (false, false, toc_state.visible);
+    let mut prev_view_mode = (false, false, toc_state.visible, false);
 
     loop {
-        let view_mode = (metadata_view.is_some(), doc_picker.is_some(), toc_state.visible);
+        let view_mode = (
+            metadata_view.is_some(),
+            doc_picker.is_some(),
+            toc_state.visible,
+            help_view.is_some(),
+        );
         if view_mode != prev_view_mode {
             prev_view_mode = view_mode;
             let _ = terminal.clear();
@@ -2178,7 +2153,9 @@ fn run_app(
             let main_area = outer[0];
             let status_area = outer[1];
 
-            if let Some(ref fields) = metadata_view {
+            if let Some(hs) = help_view.as_mut() {
+                frame.render_widget(HelpOverlay { state: hs }, main_area);
+            } else if let Some(ref fields) = metadata_view {
                 render_metadata_overlay(
                     fields,
                     main_area,
@@ -2265,8 +2242,16 @@ fn run_app(
                 }
             }
 
-            // Status bar: session_input > synctex_probe > status_message > search_input > goto_input > normal
-            if let Some(ref input) = session_input {
+            // Status bar: help > session_input > synctex_probe > status_message > search_input > goto_input > normal
+            if let Some(hs) = help_view.as_ref() {
+                let line = Line::from(vec![Span::styled(
+                    hs.status_text(),
+                    Style::default().fg(Color::Black).bg(Color::Cyan),
+                )]);
+                Paragraph::new(line)
+                    .style(Style::default().bg(Color::Cyan))
+                    .render(status_area, frame.buffer_mut());
+            } else if let Some(ref input) = session_input {
                 let prompt = format!(" Session name: {}█  (Enter: save, Esc: cancel) ", input);
                 let line = Line::from(vec![Span::styled(
                     prompt,
@@ -2390,7 +2375,8 @@ fn run_app(
 
             // Handle mouse events
             if let Event::Mouse(mouse) = ev {
-                let overlay_active = metadata_view.is_some()
+                let overlay_active = help_view.is_some()
+                    || metadata_view.is_some()
                     || doc_picker.is_some()
                     || synctex_probe.is_some()
                     || session_input.is_some()
@@ -2547,6 +2533,51 @@ fn run_app(
 
             if let Event::Key(key) = ev {
                 if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+
+                // Help overlay (`?`), with `/` to search the shortcuts
+                if let Some(hs) = help_view.as_mut() {
+                    let ctrl = key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL);
+                    let page = hs.page();
+                    let mut close = false;
+                    match key.code {
+                        KeyCode::Down => hs.scroll_by(1),
+                        KeyCode::Up => hs.scroll_by(-1),
+                        KeyCode::PageDown => hs.scroll_by(page),
+                        KeyCode::PageUp => hs.scroll_by(-page),
+                        KeyCode::Char('c') if ctrl => close = true,
+                        KeyCode::Esc if hs.typing => hs.clear_search(),
+                        KeyCode::Enter if hs.typing => hs.typing = false,
+                        KeyCode::Backspace if hs.typing => {
+                            if hs.query.is_empty() {
+                                hs.typing = false;
+                            } else {
+                                hs.pop_char();
+                            }
+                        }
+                        KeyCode::Char(c) if hs.typing && !ctrl => hs.push_char(c),
+                        KeyCode::Esc => {
+                            if hs.query.is_empty() {
+                                close = true;
+                            } else {
+                                hs.clear_search();
+                            }
+                        }
+                        KeyCode::Char('?') | KeyCode::Char('q') => close = true,
+                        KeyCode::Char('/') => hs.start_search(),
+                        KeyCode::Char('j') => hs.scroll_by(1),
+                        KeyCode::Char('k') => hs.scroll_by(-1),
+                        KeyCode::Char('d') if ctrl => hs.scroll_by(page),
+                        KeyCode::Char('u') if ctrl => hs.scroll_by(-page),
+                        KeyCode::Char(' ') => hs.scroll_by(page),
+                        KeyCode::Char('g') | KeyCode::Home => hs.scroll_to_top(),
+                        KeyCode::Char('G') | KeyCode::End => hs.scroll_to_bottom(),
+                        _ => {}
+                    }
+                    if close {
+                        help_view = None;
+                    }
                     continue;
                 }
 
@@ -3077,6 +3108,7 @@ fn run_app(
                         KeyCode::Char('j') | KeyCode::Down => pdf_state.scroll_down(3),
                         KeyCode::Char('k') | KeyCode::Up => pdf_state.scroll_up(3),
                         KeyCode::Char('i') => pdf_state.toggle_invert(source),
+                        KeyCode::Char('?') => help_view = Some(HelpState::new()),
                         KeyCode::Char('v') => {
                             let (page, pdf_y) = pdf_state.current_pdf_position();
                             if selection_state.enter_caret_mode(source, page, pdf_y) {
