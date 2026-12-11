@@ -24,6 +24,11 @@ pub struct LineInfo {
     pub y1: f32,
     pub char_start: usize,
     pub char_end: usize,
+    /// Vertical extent used for hit testing: `y0..y1` widened to cover half of
+    /// the inter-line gap to neighbouring lines, so the cursor never falls
+    /// "between" lines of a paragraph (see [`PageText::compute_hit_spans`]).
+    pub hit_y0: f32,
+    pub hit_y1: f32,
 }
 
 /// Extracted character and line geometry for a single page (in PDF points, top-left origin).
@@ -130,12 +135,54 @@ impl PageText {
                         y1,
                         char_start,
                         char_end,
+                        hit_y0: y0,
+                        hit_y1: y1,
                     });
                 }
             }
         }
 
-        Ok(Self { chars, lines })
+        let mut pt = Self { chars, lines };
+        pt.compute_hit_spans();
+        Ok(pt)
+    }
+
+    /// Widen each line's vertical hit extent (`hit_y0..hit_y1`) to the midpoint
+    /// of the gap to the nearest horizontally-overlapping line above/below.
+    ///
+    /// MuPDF line boxes can be much shorter than the line pitch (e.g. ~5pt tall
+    /// with ~11pt pitch in ACM papers). Without this, a cursor between two lines
+    /// of one column matches nothing directly and can snap to a line of the
+    /// other column, making the selection jump around while dragging.
+    pub fn compute_hit_spans(&mut self) {
+        let n = self.lines.len();
+        let mut spans = Vec::with_capacity(n);
+        for i in 0..n {
+            let l = &self.lines[i];
+            let h = (l.y1 - l.y0).max(1.0);
+            let max_gap = (h * 3.0).max(12.0);
+            let mut above: Option<f32> = None; // bottom of nearest line above
+            let mut below: Option<f32> = None; // top of nearest line below
+            for (j, o) in self.lines.iter().enumerate() {
+                if j == i || o.x1.min(l.x1) - o.x0.max(l.x0) <= 0.0 {
+                    continue;
+                }
+                if o.y1 <= l.y0 + 0.5 && l.y0 - o.y1 <= max_gap {
+                    above = Some(above.map_or(o.y1, |a: f32| a.max(o.y1)));
+                }
+                if o.y0 >= l.y1 - 0.5 && o.y0 - l.y1 <= max_gap {
+                    below = Some(below.map_or(o.y0, |b: f32| b.min(o.y0)));
+                }
+            }
+            let pad = h * 0.5;
+            let hy0 = above.map_or(l.y0 - pad, |a| (a + l.y0) * 0.5);
+            let hy1 = below.map_or(l.y1 + pad, |b| (l.y1 + b) * 0.5);
+            spans.push((hy0.min(l.y0), hy1.max(l.y1)));
+        }
+        for (l, (a, b)) in self.lines.iter_mut().zip(spans) {
+            l.hit_y0 = a;
+            l.hit_y1 = b;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -152,7 +199,7 @@ impl PageText {
         // 1. Exact bounding box hit (handles overlapping columns unambiguously).
         let mut exact_best: Option<(usize, f32)> = None;
         for (i, l) in self.lines.iter().enumerate() {
-            if x >= l.x0 && x <= l.x1 && y >= l.y0 && y <= l.y1 {
+            if x >= l.x0 && x <= l.x1 && y >= l.hit_y0 && y <= l.hit_y1 {
                 let cy = (l.y0 + l.y1) * 0.5;
                 let dist = (y - cy).abs();
                 if exact_best.map_or(true, |(_, d)| dist < d) {
@@ -166,10 +213,18 @@ impl PageText {
 
         // 2. Cursor is vertically within a line's span and to the right of it
         // (e.g. clicking/dragging past the end of a short line). Pick the closest
-        // such line to the left of `x`.
+        // such line to the left of `x`, unless `x` lies inside another column that
+        // starts after that line ends (e.g. in a paragraph gap of the right column
+        // of a two-column paper) — then the fallback keeps us in that column.
+        let in_later_column = |cand: &LineInfo| {
+            self.lines.iter().any(|m| {
+                let dy = (m.hit_y0 - y).max(0.0).max(y - m.hit_y1);
+                m.x0 > cand.x1 && x >= m.x0 - 12.0 && x <= m.x1 + 12.0 && dy <= 28.0
+            })
+        };
         let mut right_of_line: Option<(usize, f32)> = None;
         for (i, l) in self.lines.iter().enumerate() {
-            if y >= l.y0 && y <= l.y1 && x > l.x1 {
+            if y >= l.hit_y0 && y <= l.hit_y1 && x > l.x1 {
                 let dx = x - l.x1;
                 if right_of_line.map_or(true, |(_, d)| dx < d) {
                     right_of_line = Some((i, dx));
@@ -177,39 +232,17 @@ impl PageText {
             }
         }
         if let Some((idx, _)) = right_of_line {
-            return Some(idx);
-        }
-
-        // Check whether a column horizontally containing `x` has a nearby line
-        // vertically (e.g. passing through a paragraph gap in the left column of a
-        // two-column paper while the right column has a line at this exact `y`).
-        let has_nearby_same_col = self.lines.iter().any(|l| {
-            let dy = (l.y0 - y).max(0.0).max(y - l.y1);
-            x >= l.x0 - 12.0 && x <= l.x1 + 12.0 && dy <= 28.0
-        });
-
-        // 3. Cursor is vertically within a line's span and to its left (e.g. left margin),
-        // provided we aren't inside a paragraph gap of another column at `x`.
-        if !has_nearby_same_col {
-            let mut left_of_line: Option<(usize, f32)> = None;
-            for (i, l) in self.lines.iter().enumerate() {
-                if y >= l.y0 && y <= l.y1 && x < l.x0 {
-                    let dx = l.x0 - x;
-                    if left_of_line.map_or(true, |(_, d)| dx < d) {
-                        left_of_line = Some((i, dx));
-                    }
-                }
-            }
-            if let Some((idx, _)) = left_of_line {
+            if !in_later_column(&self.lines[idx]) {
                 return Some(idx);
             }
         }
 
-        // 4. General fallback: minimize weighted vertical + horizontal distance
-        // to the line bbox, keeping drags inside the current column.
+        // 3. (Margins, paragraph gaps, etc.) Vertical distance is weighted so a
+        // nearby line in the cursor's own column beats a line at the exact `y`
+        // in another column.
         let mut best: Option<(usize, f32)> = None;
         for (i, l) in self.lines.iter().enumerate() {
-            let dy = (l.y0 - y).max(0.0).max(y - l.y1);
+            let dy = (l.hit_y0 - y).max(0.0).max(y - l.hit_y1);
             let dx = (l.x0 - x).max(0.0).max(x - l.x1);
             let score = dy * 3.0 + dx;
             if best.map_or(true, |(_, s)| score < s) {
@@ -698,6 +731,8 @@ mod tests {
                 y1,
                 char_start,
                 char_end: chars.len(),
+                hit_y0: y0,
+                hit_y1: y1,
             });
         };
 
@@ -706,7 +741,9 @@ mod tests {
         push_line("Left para two", 1, 50.0, 146.0, 158.0);
         push_line("Right column line", 2, 310.0, 130.0, 142.0);
 
-        PageText { chars, lines }
+        let mut pt = PageText { chars, lines };
+        pt.compute_hit_spans();
+        pt
     }
 
     #[test]
@@ -729,6 +766,57 @@ mod tests {
             "should stay in left column, got line {}",
             pt.chars[idx].line_idx
         );
+    }
+
+    /// ACM-style page: line boxes (~5pt) much shorter than the line pitch (~11pt),
+    /// two columns whose lines are vertically offset from each other.
+    fn make_tight_box_two_col_page() -> PageText {
+        let mut chars = Vec::new();
+        let mut lines = Vec::new();
+        for (col, (x0, y_start)) in [(54.0f32, 100.0f32), (318.0, 105.0)].into_iter().enumerate() {
+            for row in 0..5 {
+                let y0 = y_start + row as f32 * 11.0;
+                let line_idx = lines.len();
+                let char_start = chars.len();
+                for k in 0..30 {
+                    let cx = x0 + k as f32 * 8.0;
+                    chars.push(CharInfo { ch: 'a', x0: cx, y0, x1: cx + 8.0, y1: y0 + 5.0, line_idx, block_idx: col });
+                }
+                lines.push(LineInfo {
+                    block_idx: col,
+                    x0,
+                    y0,
+                    x1: x0 + 240.0,
+                    y1: y0 + 5.0,
+                    char_start,
+                    char_end: chars.len(),
+                    hit_y0: y0,
+                    hit_y1: y0 + 5.0,
+                });
+            }
+        }
+        let mut pt = PageText { chars, lines };
+        pt.compute_hit_spans();
+        pt
+    }
+
+    #[test]
+    fn hit_test_between_tight_lines_stays_in_column() {
+        let pt = make_tight_box_two_col_page();
+        // Sweep the left margin, the left column and the right column across
+        // the inter-line gaps; hits must never land in the other column.
+        let mut y = 98.0;
+        while y < 150.0 {
+            for x in [30.0, 40.0, 100.0, 290.0] {
+                let c = &pt.chars[pt.hit_test(x, y).unwrap()];
+                assert_eq!(c.block_idx, 0, "({x},{y}) jumped to right column");
+            }
+            for x in [330.0, 450.0, 570.0] {
+                let c = &pt.chars[pt.hit_test(x, y).unwrap()];
+                assert_eq!(c.block_idx, 1, "({x},{y}) jumped to left column");
+            }
+            y += 1.0;
+        }
     }
 
     #[test]

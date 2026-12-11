@@ -125,8 +125,11 @@ pub struct PdfViewState {
     last_link_overlay: Option<(usize, usize)>,
     last_search_overlay: Option<(String, usize, usize)>,
     last_selection_version: u64,
-    /// Stripes that currently have highlight overlays: (page, stripe_index)
-    dirty_highlight_stripes: HashSet<(usize, usize)>,
+    /// Stripes that currently have highlight overlays: (page, stripe_index) ->
+    /// signature of the highlights drawn into that stripe (0 = not drawn yet).
+    /// Lets `update_image` skip re-encoding/re-transmitting stripes whose
+    /// highlights did not change, which avoids flicker while drag-selecting.
+    dirty_highlight_stripes: HashMap<(usize, usize), u64>,
 
     // Pre-render: next page to render, renders outward from start
     prerender_queue: Vec<usize>,
@@ -169,7 +172,7 @@ impl PdfViewState {
             last_link_overlay: None,
             last_search_overlay: None,
             last_selection_version: 0,
-            dirty_highlight_stripes: HashSet::new(),
+            dirty_highlight_stripes: HashMap::new(),
             prerender_queue: Vec::new(),
             prerender_pos: 0,
             inverted: false,
@@ -788,11 +791,11 @@ impl PdfViewState {
         if link_changed {
             if let Some((old_page, _)) = self.last_link_overlay {
                 self.rendered_pages.remove(&old_page);
-                self.dirty_highlight_stripes.retain(|(p, _)| *p != old_page);
+                self.dirty_highlight_stripes.retain(|(p, _), _| *p != old_page);
             }
             if let Some((new_page, _)) = link_overlay {
                 self.rendered_pages.remove(&new_page);
-                self.dirty_highlight_stripes.retain(|(p, _)| *p != new_page);
+                self.dirty_highlight_stripes.retain(|(p, _), _| *p != new_page);
             }
             self.last_link_overlay = link_overlay;
         }
@@ -842,7 +845,7 @@ impl PdfViewState {
         let evict_start = current.saturating_sub(15);
         let evict_end = (current + 16).min(self.page_count);
         self.rendered_pages.retain(|&page, _| page >= evict_start && page < evict_end);
-        self.dirty_highlight_stripes.retain(|&(page, _)| page >= evict_start && page < evict_end);
+        self.dirty_highlight_stripes.retain(|&(page, _), _| page >= evict_start && page < evict_end);
 
         // Build protocols for pages in the visible window (from cached PNGs)
         let mut newly_built_pages: HashSet<usize> = HashSet::new();
@@ -861,7 +864,7 @@ impl PdfViewState {
         let old_dirty = if overlays_changed {
             std::mem::take(&mut self.dirty_highlight_stripes)
         } else {
-            HashSet::new()
+            HashMap::new()
         };
 
         // Build highlight overlays — only rebuild individual stripes that overlap highlights
@@ -945,7 +948,7 @@ impl PdfViewState {
                 let s1 = (((hl.y1 * scale) as u32 + font_height - 1) / font_height.max(1)) as usize;
                 for s in s0..s1.min(stripe_count) {
                     dirty_stripes[s] = true;
-                    self.dirty_highlight_stripes.insert((page_idx, s));
+                    self.dirty_highlight_stripes.insert((page_idx, s), 0);
                 }
             }
 
@@ -972,8 +975,6 @@ impl PdfViewState {
                     if s >= stripe_pngs.len() {
                         break;
                     }
-                    // Decode this one stripe, overlay highlights onto it, re-encode protocol
-                    let base_stripe = decode_png(&stripe_pngs[s]);
                     let stripe_y_offset = (s as u32 * font_height) as f32 / scale;
                     let stripe_h = font_height as f32 / scale;
 
@@ -991,6 +992,19 @@ impl PdfViewState {
                         })
                         .collect();
 
+                    // Skip stripes whose highlights are unchanged since they were
+                    // last drawn into the (still live) protocol for this page.
+                    let sig = highlight_signature(&local_highlights);
+                    self.dirty_highlight_stripes.insert((page_idx, s), sig);
+                    if has_protocols
+                        && !newly_built_pages.contains(&page_idx)
+                        && old_dirty.get(&(page_idx, s)) == Some(&sig)
+                    {
+                        continue;
+                    }
+
+                    // Decode this one stripe, overlay highlights onto it, re-encode protocol
+                    let base_stripe = decode_png(&stripe_pngs[s]);
                     let highlighted = overlay_highlights(&base_stripe, self.zoom, &local_highlights);
                     if let Some(proto) = self.build_protocol(highlighted) {
                         if let Some(page_protos) = self.rendered_pages.get_mut(&page_idx) {
@@ -1004,8 +1018,8 @@ impl PdfViewState {
         }
 
         // Restore previously highlighted stripes that are no longer highlighted
-        for (page_idx, stripe_idx) in old_dirty {
-            if self.dirty_highlight_stripes.contains(&(page_idx, stripe_idx)) {
+        for (page_idx, stripe_idx) in old_dirty.into_keys() {
+            if self.dirty_highlight_stripes.contains_key(&(page_idx, stripe_idx)) {
                 continue;
             }
             if page_idx < window_start || page_idx >= window_end {
@@ -1117,6 +1131,22 @@ impl PdfViewState {
             }
         }
     }
+}
+
+/// Stable, non-zero hash of a stripe's highlight rectangles (0 is reserved
+/// for "not drawn").
+fn highlight_signature(highlights: &[HighlightRect]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for hl in highlights {
+        hl.x0.to_bits().hash(&mut h);
+        hl.y0.to_bits().hash(&mut h);
+        hl.x1.to_bits().hash(&mut h);
+        hl.y1.to_bits().hash(&mut h);
+        hl.color.hash(&mut h);
+        hl.alpha.to_bits().hash(&mut h);
+    }
+    h.finish().max(1)
 }
 
 pub struct PdfWidget;
