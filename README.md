@@ -228,6 +228,19 @@ tui-pdf --completions zsh
 
 Press `/` to open the search prompt, type your query, and press `Enter`. The viewer searches incrementally (20 pages per frame tick) starting from the current page, so results appear almost instantly. Use `n` and `p` to jump between matches. The current match is highlighted in orange, other matches in yellow. Press `Esc` to clear the search.
 
+### Text selection
+
+Select text with the mouse, like in a graphical PDF viewer:
+
+- **Click and drag** to select a range. The selection can span multiple lines and pages. Drag above or below the viewer to auto-scroll, or use the mouse wheel while holding the button to extend the selection further.
+- **Double-click** selects a word; **triple-click** selects the whole line.
+- The selection is highlighted in blue on the page and **copied to the clipboard automatically** when you release the button. The status bar shows how many characters were copied.
+- Press `y`, `c` or `Ctrl+C` to copy the current selection again. Press `Esc`, or click without dragging, to clear it.
+
+Selection follows the PDF's own text layout. It stays inside the column you are dragging in on two-column papers. Lines are separated by newlines, and paragraphs and page breaks by a blank line in the copied text. A plain click and drag selects text; `Ctrl+Click` is reserved for SyncTeX reverse search. Selection works on PDF and Markdown documents, not on rendered web pages or scanned PDFs without a text layer.
+
+Copying uses `xclip`, `xsel` or `wl-copy` if available, and falls back to OSC 52 on terminals that support it.
+
 ### Links
 
 Press `l` to activate link mode on the current page. Internal links are highlighted in blue, with the selected link in yellow. Use `j`/`k` to select a link, `Enter` to follow it. Press `b` at any time to jump back to where you were before following a link.
